@@ -7582,25 +7582,33 @@ client.on('interactionCreate', async (interaction) => {
         if (!draft || draft.guildId !== interaction.guildId || draft.createdBy !== interaction.user.id) {
           return interaction.reply({ content: 'This announcement preview expired or belongs to another team member. Run /announce again.', ephemeral: true });
         }
+
+        await interaction.deferUpdate();
+
         if (now() - draft.createdAt > 30 * 60 * 1000) {
           announcementDrafts.delete(draftId);
-          return interaction.update({ content: '⌛ This announcement preview expired. Run /announce again.', embeds: [], components: [] });
+          return interaction.editReply({ content: '⌛ This announcement preview expired. Run /announce again.', embeds: [], components: [] });
         }
         if (action === 'announcement_cancel') {
           announcementDrafts.delete(draftId);
-          return interaction.update({ content: 'Cancelled. Nothing was published.', embeds: [], components: [] });
+          return interaction.editReply({ content: 'Cancelled. Nothing was published.', embeds: [], components: [] });
         }
 
         const channel = interaction.guild.channels.cache.find((c) => baseChannelName(c.name) === 'announcements' && c.isTextBased());
-        if (!channel) return interaction.reply({ content: '#announcements could not be found. Run /setup-linko first.', ephemeral: true });
-        const payload = buildAnnouncementPayload(draft, interaction.guild);
-        const sent = await channel.send(payload);
-        db.prepare(`INSERT INTO announcements
-          (created_by, title, body, image_url, cta_json, x_only, discord_message_id, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(draft.createdBy, draft.title || null, draft.body || null, draft.imageUrl || null, JSON.stringify(draft.links ?? []), draft.xOnly ? 1 : 0, sent.id, now());
-        announcementDrafts.delete(draftId);
-        return interaction.update({ content: `✅ Published in ${channel}.`, embeds: [], components: [] });
+        if (!channel) return interaction.editReply({ content: '#announcements could not be found. Run /setup-linko first.', embeds: [], components: [] });
+        try {
+          const payload = buildAnnouncementPayload(draft, interaction.guild);
+          const sent = await channel.send(payload);
+          db.prepare(`INSERT INTO announcements
+            (created_by, title, body, image_url, cta_json, x_only, discord_message_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(draft.createdBy, draft.title || null, draft.body || null, draft.imageUrl || null, JSON.stringify(draft.links ?? []), draft.xOnly ? 1 : 0, sent.id, now());
+          announcementDrafts.delete(draftId);
+          return interaction.editReply({ content: `✅ Published in ${channel}.`, embeds: [], components: [] });
+        } catch (error) {
+          logLinkoError('announcement-publish', error);
+          return interaction.editReply({ content: `❌ Announcement could not be published: ${String(error?.message ?? error).slice(0, 700)}`, embeds: [], components: [] }).catch(() => {});
+        }
       }
       if (interaction.customId.startsWith('social_approve:')) {
         const [, id] = interaction.customId.split(':');
