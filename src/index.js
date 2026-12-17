@@ -1977,8 +1977,8 @@ async function syncFTradersClub(guild) {
   await guild.roles.fetch();
   await guild.channels.fetch();
   const roles = guild.roles.cache.filter((r) => r.name.toLowerCase() === 'ftraders');
-  if (roles.size !== 1) throw new Error('Expected exactly one existing FTraders role');
-  const role = roles.first();
+  if (roles.size > 1) throw new Error('Multiple FTraders roles; resolve duplicate roles before granting access');
+  const role = roles.first() ?? await guild.roles.create({ name: 'FTraders', permissions: [], mentionable: false, reason: 'LINKO private FTraders club' });
   const P = PermissionFlagsBits;
   const perms = [
     { id: guild.id, deny: [P.ViewChannel, P.Connect, P.SendMessages] },
