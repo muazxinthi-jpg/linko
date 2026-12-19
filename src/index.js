@@ -1967,7 +1967,41 @@ async function backfillRecentActivity(guild, days = 7) {
 function containsLink(content) {
   return /(https?:\/\/|www\.|discord\.gg\/|discord\.com\/invite\/|(?:^|\s)[a-z0-9][a-z0-9.-]*\.(?:com|io|xyz|net|org|gg|app|ai|finance|exchange|de|co|dev|me|ru|uk|tv|link|ly|site|online|shop|info|cc|to|so|pro|cloud|fun)\b)/i.test(content);
 }
+function hasFTradersRole(member) {
+  if (!member || communityName().trim().toLowerCase() !== 'klineo') return false;
+  const roles = member.guild.roles.cache.filter((r) => r.name.toLowerCase() === 'ftraders');
+  return roles.size === 1 && member.roles.cache.has(roles.first().id);
+}
+async function syncFTradersClub(guild) {
+  if (communityName().trim().toLowerCase() !== 'klineo') return;
+  await guild.roles.fetch();
+  await guild.channels.fetch();
+  const roles = guild.roles.cache.filter((r) => r.name.toLowerCase() === 'ftraders');
+  if (roles.size > 1) throw new Error('Multiple FTraders roles; resolve duplicate roles before granting access');
+  const role = roles.first() ?? await guild.roles.create({ name: 'FTraders', permissions: [], mentionable: false, reason: 'LINKO private FTraders club' });
+  const P = PermissionFlagsBits;
+  const perms = [
+    { id: guild.id, deny: [P.ViewChannel, P.Connect, P.SendMessages] },
+    { id: role.id, allow: [P.ViewChannel, P.Connect, P.Speak, P.Stream, P.SendMessages, P.ReadMessageHistory, P.EmbedLinks, P.AttachFiles] },
+    { id: client.user.id, allow: [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.ManageChannels] },
+  ];
+  const ensure = async (name, type, parent) => {
+    const matches = guild.channels.cache.filter((c) => c.name === name && c.type === type && (!parent || c.parentId === parent.id));
+    if (matches.size > 1) throw new Error('Duplicate FTraders channel: ' + name);
+    const existing = matches.first();
+    if (existing) {
+      await existing.permissionOverwrites.set(perms, 'LINKO FTraders private access');
+      return existing;
+    }
+    return guild.channels.create({ name, type, ...(parent ? { parent: parent.id } : {}), permissionOverwrites: perms, reason: 'LINKO FTraders private access' });
+  };
+  const category = await ensure('FTRADERS CLUB', ChannelType.GuildCategory);
+  await ensure('ftraders-chat', ChannelType.GuildText, category);
+  await ensure('FTraders Lounge', ChannelType.GuildVoice, category);
+  console.log('[LINKO] FTraders private channels synced');
+}
 async function enforceCommunityLinkRule(message) {
+  if (hasFTradersRole(message.member)) return false;
   if (hasStaffRole(message.member) || message.member.permissions.has(PermissionFlagsBits.Administrator)) return false;
   if (!containsLink(message.content)) return false;
   await message.delete().catch((error) => logLinkoError('link-filter-delete', error));
@@ -7187,6 +7221,7 @@ client.once('clientReady', async () => {
         await syncV102017KlineOGuide(fullGuild).catch((error) => logLinkoError('v10.20.17-klineo-guide', error));
         await syncV102019LeaderboardUsernames(fullGuild).catch((error) => logLinkoError('v10.20.19-leaderboard-usernames', error));
         await syncV102020ClickableLeaderboardUsernames(fullGuild).catch((error) => logLinkoError('v10.20.20-clickable-leaderboard-usernames', error));
+        await syncFTradersClub(fullGuild).catch((error) => logLinkoError('ftraders-club', error));
         if (projectProfileComplete()) await refreshBrandMessages(fullGuild).catch((error) => logLinkoError('project-profile-brand-refresh', error));
         console.log(`Registered LINKO commands in ${fullGuild.name} (${fullGuild.id}) · XP label: ${xpLabel()}`);
         console.log('LINKO v10.20.20 active: clickable mobile-safe leaderboard usernames, cleaned KlineO guide styling, KREATOR publishing gate, polished Community Health visuals, audited leaderboards, and existing workflows preserved.');
@@ -7399,6 +7434,7 @@ client.on('messageCreate', async (message) => {
   if (
     moduleEnabled('kreator') &&
     kreatorDiscussionChannels.has(channelBase) &&
+    !hasFTradersRole(message.member) &&
     !hasStaffRole(message.member) &&
     containsSupportedSocialPostUrl(message.content)
   ) {
@@ -7415,7 +7451,7 @@ client.on('messageCreate', async (message) => {
     db.prepare('UPDATE member_activation SET introduced_at = COALESCE(introduced_at, ?) WHERE user_id = ?').run(now(), message.author.id);
     scheduleHealthUpdate(message.guild);
   }
-  if (containsLink(message.content)) {
+  if (containsLink(message.content) && !hasFTradersRole(message.member)) {
     const managedBlocked = managed && !Number(managed.links_allowed);
     const shouldDelete = (isPublicBlocked && !hasStaffRole(message.member)) || (isSignal && !canShareSignalLinks(message.member)) || (managedBlocked && !hasStaffRole(message.member));
     if (shouldDelete) {
