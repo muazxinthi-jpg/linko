@@ -1028,6 +1028,7 @@ const ROLE_SPECS = [
   { key: 'studio', name: 'STUDIO CLIENT', color: 0xF59E0B, hoist: true, permissions: [] },
   { key: 'founder', name: 'VERIFIED FOUNDER', color: BRAND.emerald, hoist: true, permissions: [] },
   { key: 'partner', name: 'PARTNER', color: BRAND.blue, hoist: true, permissions: [] },
+  { key: 'trader', name: 'Trader', color: BRAND.cyan, hoist: true, permissions: [] },
   { key: 'creator', name: 'KREATOR', color: 0xA855F7, hoist: true, permissions: [] },
   { key: 'ambassador', name: 'AMBASSADOR', color: BRAND.limeSoft, hoist: true, permissions: [] },
   ...[...RANKS].reverse().map((rank) => ({ ...rank, hoist: false, permissions: [] })),
@@ -1563,6 +1564,14 @@ const commands = [
         { name: 'Welcome', value: 'welcome' }, { name: 'Verification', value: 'verify' }, { name: 'Official Links', value: 'official' }, { name: 'Social', value: 'social' }, { name: 'Founder Hub', value: 'founder' },
       )))
     .addSubcommand((sc) => sc.setName('status').setDescription('Show which community section images are configured.')),
+
+  new SlashCommandBuilder()
+    .setName('trader')
+    .setDescription('Server Founder only: grant or revoke Trader access.')
+    .addSubcommand((sc) => sc.setName('grant').setDescription('Grant Trader to a member.')
+      .addUserOption((o) => o.setName('member').setDescription('Member').setRequired(true)))
+    .addSubcommand((sc) => sc.setName('revoke').setDescription('Revoke Trader from a member.')
+      .addUserOption((o) => o.setName('member').setDescription('Member').setRequired(true))),
 
   new SlashCommandBuilder()
     .setName('grant-klineo-role')
@@ -5475,6 +5484,44 @@ async function syncAnnouncementChannelPermissions(guild) {
   await channel.edit({ topic: `${communityName()} official announcements. Published through /announce by Core/Team.` }).catch(() => {});
 }
 
+async function syncFounderTraderAccess(guild) {
+  // Idempotent startup sync. Avoid a full /setup-linko rebuild or changes to FTraders rooms.
+  await guild.roles.fetch();
+  await guild.channels.fetch();
+  const trader = await ensureRole(guild, ROLE_SPECS.find((spec) => spec.key === 'trader'));
+  const botMember = await guild.members.fetchMe();
+  const ceiling = botMember.roles.highest.position;
+  if (trader.position < ceiling - 1) {
+    await trader.setPosition(ceiling - 1, 'Keep Trader above staff roles so only the guild owner or LINKO can assign it');
+  }
+  const staff = [coreRoleName(), teamRoleName(), 'MODERATOR']
+    .map((name) => guild.roles.cache.find((role) => role.name === name))
+    .filter(Boolean);
+  const traderVoices = new Set(['📈 Trading Floor', '🌐 Market Room', '🤖 AI Lab']);
+  const verified = guild.roles.cache.find((role) => role.name === 'VERIFIED MEMBER');
+  const signalName = CATEGORY_NAMES.signal;
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.name === signalName && channel.type === ChannelType.GuildCategory) {
+      await channel.permissionOverwrites.edit(trader, { ViewChannel: true, ReadMessageHistory: true, SendMessages: true }, { reason: 'Founder controlled Trader access' });
+    } else if (channel.parent?.name === signalName && (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildVoice)) {
+      const flags = channel.type === ChannelType.GuildVoice
+        ? { ViewChannel: true, Connect: true, Speak: true }
+        : { ViewChannel: true, ReadMessageHistory: true, SendMessages: true };
+      await channel.permissionOverwrites.edit(trader, flags, { reason: 'Founder controlled Trader access' });
+    } else if (traderVoices.has(channel.name) && channel.type === ChannelType.GuildVoice) {
+      if (verified && channel.permissionOverwrites.cache.has(verified.id)) {
+        await channel.permissionOverwrites.delete(verified, 'Trader-only voice access');
+      }
+      await channel.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: false, Connect: false }, { reason: 'Trader-only voice access' });
+      await channel.permissionOverwrites.edit(trader, { ViewChannel: true, Connect: true, Speak: true }, { reason: 'Trader-only voice access' });
+      for (const staffRole of staff) {
+        await channel.permissionOverwrites.edit(staffRole, { ViewChannel: true, Connect: true, Speak: true }, { reason: 'Preserve staff voice access' });
+      }
+    }
+  }
+  console.log('LINKO Founder-controlled Trader role + trading channel access synced.');
+}
+
 async function buildKlineO(guild) {
   setSetupPhase('01/11 · Fetch server state + migrate legacy structure');
   await guild.roles.fetch();
@@ -5499,7 +5546,7 @@ async function buildKlineO(guild) {
 
   const me = await guild.members.fetchMe();
   const ceiling = me.roles.highest.position;
-  const orderedNames = [coreRoleName(), teamRoleName(), 'MODERATOR', ...(moduleEnabled('liquidity_studio') ? ['STUDIO CLIENT'] : []), ...(moduleEnabled('founder_hub') ? ['VERIFIED FOUNDER'] : []), 'PARTNER', ...(moduleEnabled('kreator') ? ['KREATOR'] : []), 'AMBASSADOR', 'VERIFIED MEMBER', 'PRIME', 'VANGUARD', 'STRATEGIST', 'OPERATOR', 'ANALYST', 'SCOUT', 'OBSERVER', ...INTERESTS.map((x) => `${INTEREST_ROLE_PREFIX}${x[1]}`)];
+  const orderedNames = ['Trader', coreRoleName(), teamRoleName(), 'MODERATOR', ...(moduleEnabled('liquidity_studio') ? ['STUDIO CLIENT'] : []), ...(moduleEnabled('founder_hub') ? ['VERIFIED FOUNDER'] : []), 'PARTNER', ...(moduleEnabled('kreator') ? ['KREATOR'] : []), 'AMBASSADOR', 'VERIFIED MEMBER', 'PRIME', 'VANGUARD', 'STRATEGIST', 'OPERATOR', 'ANALYST', 'SCOUT', 'OBSERVER', ...INTERESTS.map((x) => `${INTEREST_ROLE_PREFIX}${x[1]}`)];
   const movable = orderedNames.map((n) => guild.roles.cache.find((r) => r.name === n)).filter((r) => r && r.position < ceiling);
   const positions = movable.map((r, i) => ({ role: r.id, position: Math.max(1, ceiling - 1 - i) }));
   if (positions.length) await guild.roles.setPositions(positions).catch((e) => console.warn('Role order warning:', e.message));
@@ -5514,7 +5561,7 @@ async function buildKlineO(guild) {
   const creatorsPrivate = privateFor(everyone, [roles.creator, ...staff]);
   const foundersPrivate = privateFor(everyone, [roles.founder, roles.studio, ...staff]);
   const studioPrivate = privateFor(everyone, [roles.studio, ...staff]);
-  const signalRoles = [roles.l3, roles.l4, roles.l5, roles.l6, roles.l7, ...staff];
+  const signalRoles = [roles.trader, roles.l3, roles.l4, roles.l5, roles.l6, roles.l7, ...staff];
   const signalPrivate = privateFor(everyone, signalRoles);
   const l5plus = [roles.l5, roles.l6, roles.l7, ...staff];
   const l6plus = [roles.l6, roles.l7, ...staff];
@@ -5658,7 +5705,8 @@ async function buildKlineO(guild) {
 
   const publicVoices = [['📈 Trading Floor', 50], ['🌐 Market Room', 50], ['🤖 AI Lab', 30], ['💻 Co-Working', 30], ['💬 Community Lounge', 50], [`🎙️ ${communityName()} AMA`, 99], ['💤 AFK', 99]];
   for (const [name, limit] of publicVoices) {
-    const c = await ensureVoiceChannel(guild, categories.voice, { name, userLimit: limit, reuseDefaultVoice: name === '💬 Community Lounge' }, privateVoiceFor(everyone, [roles.verified, ...staff]));
+    const traderVoice = ['📈 Trading Floor', '🌐 Market Room', '🤖 AI Lab'].includes(name);
+    const c = await ensureVoiceChannel(guild, categories.voice, { name, userLimit: limit, reuseDefaultVoice: name === '💬 Community Lounge' }, privateVoiceFor(everyone, traderVoice ? [roles.trader, ...staff] : [roles.verified, ...staff]));
     if (name === '💤 AFK') await guild.setAFKChannel(c, 'LINKO setup').catch(() => {});
   }
 
@@ -7222,6 +7270,7 @@ client.once('clientReady', async () => {
         await syncV102019LeaderboardUsernames(fullGuild).catch((error) => logLinkoError('v10.20.19-leaderboard-usernames', error));
         await syncV102020ClickableLeaderboardUsernames(fullGuild).catch((error) => logLinkoError('v10.20.20-clickable-leaderboard-usernames', error));
         await syncFTradersClub(fullGuild).catch((error) => logLinkoError('ftraders-club', error));
+        await syncFounderTraderAccess(fullGuild).catch((error) => logLinkoError('trader-access-sync', error));
         if (projectProfileComplete()) await refreshBrandMessages(fullGuild).catch((error) => logLinkoError('project-profile-brand-refresh', error));
         console.log(`Registered LINKO commands in ${fullGuild.name} (${fullGuild.id}) · XP label: ${xpLabel()}`);
         console.log('LINKO v10.20.20 active: clickable mobile-safe leaderboard usernames, cleaned KlineO guide styling, KREATOR publishing gate, polished Community Health visuals, audited leaderboards, and existing workflows preserved.');
@@ -9185,6 +9234,19 @@ Speaker bonus: **+${getSettingInt('kxp_voice_speaker_bonus')} ${label} once/even
     if (interaction.commandName === 'mod-help') {
       if (!hasStaffRole(interaction.member) && !isAdmin(interaction)) return interaction.reply({ content: 'Staff only.', ephemeral: true });
       return interaction.reply({ content: '**LINKO Moderator Commands**\n`/user-kxp` · `/give-xp` · `/remove-xp` · `/set-boost-count` · `/approve-bug` · `/referral-stats` · `/confirm-referral` · `/impact-status` · `/mark-impactful` · `/remove-message-xp` · `/impact-settings` · `/set-impact` · `/kxp-settings` · `/set-kxp` · `/voice-event` · `/leaderboard-settings` · `/creator-campaign` · `/grant-klineo-role` · `/create-client-space` · `/refresh-leaderboard` · `/export-leaderboard` · `/wallet-admin` · `/export-wallets` · `/refresh-stats` · `/server-image` · `/project-profile` · `/official-links` · `/team-profile` · `/community-health` · `/health-card` · `/refresh-health` · `/mod-inbox` · `/event` · `/suggestion` · `/language-manager` · `/channel-manager`', ephemeral: true });
+    }
+
+    if (interaction.commandName === 'trader') {
+      // Only the actual Discord guild owner may assign/revoke Trader, not an Administrator or MODERATOR.
+      if (interaction.user.id !== interaction.guild.ownerId) return interaction.reply({ content: 'Only the Server Founder (Discord server owner) can manage the Trader role.', ephemeral: true });
+      const role = interaction.guild.roles.cache.find((r) => r.name === 'Trader');
+      if (!role) return interaction.reply({ content: 'Trader role missing. Restart LINKO to sync.', ephemeral: true });
+      const user = interaction.options.getUser('member', true);
+      const member = await interaction.guild.members.fetch(user.id);
+      const action = interaction.options.getSubcommand();
+      if (action === 'grant') await member.roles.add(role, `Trader granted by Server Founder ${interaction.user.tag}`);
+      else await member.roles.remove(role, `Trader revoked by Server Founder ${interaction.user.tag}`);
+      return interaction.reply({ content: `${action === 'grant' ? '✅ Granted' : '✅ Revoked'} **Trader** ${action === 'grant' ? 'to' : 'from'} ${user}.`, ephemeral: true });
     }
 
     if (interaction.commandName === 'grant-klineo-role') {
