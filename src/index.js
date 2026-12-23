@@ -5450,6 +5450,47 @@ async function syncAnnouncementChannelPermissions(guild) {
   await channel.edit({ topic: `${communityName()} official announcements. Published through /announce by Core/Team.` }).catch(() => {});
 }
 
+async function syncFounderTraderAccess(guild) {
+  // Idempotent startup sync. Avoid a full /setup-linko rebuild or changes to unrelated channels.
+  await guild.roles.fetch();
+  await guild.channels.fetch();
+  const trader = await ensureRole(guild, ROLE_SPECS.find((spec) => spec.key === 'trader'));
+  const botMember = await guild.members.fetchMe();
+  const ceiling = botMember.roles.highest.position;
+  if (trader.position < ceiling - 1) {
+    await trader.setPosition(ceiling - 1, 'Keep Trader above staff roles so only the guild owner or LINKO can assign it');
+  }
+  const staff = [coreRoleName(), teamRoleName(), 'MODERATOR']
+    .map((name) => guild.roles.cache.find((role) => role.name === name))
+    .filter(Boolean);
+  const allowText = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.SendMessages];
+  const allowVoice = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak];
+  const traderVoices = new Set(['📈 Trading Floor', '🌐 Market Room', '🤖 AI Lab']);
+  const verified = guild.roles.cache.find((role) => role.name === 'VERIFIED MEMBER');
+  const signalName = CATEGORY_NAMES.signal;
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.name === signalName && channel.type === ChannelType.GuildCategory) {
+      await channel.permissionOverwrites.edit(trader, { ViewChannel: true, ReadMessageHistory: true, SendMessages: true }, { reason: 'Founder controlled Trader access' });
+    } else if (channel.parent?.name === signalName && (channel.type === ChannelType.GuildText || channel.type === ChannelType.GuildVoice)) {
+      const flags = channel.type === ChannelType.GuildVoice
+        ? { ViewChannel: true, Connect: true, Speak: true }
+        : { ViewChannel: true, ReadMessageHistory: true, SendMessages: true };
+      await channel.permissionOverwrites.edit(trader, flags, { reason: 'Founder controlled Trader access' });
+    } else if (traderVoices.has(channel.name) && channel.type === ChannelType.GuildVoice) {
+      // Deny the default verified-member voice access in the three Trader rooms.
+      if (verified && channel.permissionOverwrites.cache.has(verified.id)) {
+        await channel.permissionOverwrites.delete(verified, 'Trader-only voice access');
+      }
+      await channel.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: false, Connect: false }, { reason: 'Trader-only voice access' });
+      await channel.permissionOverwrites.edit(trader, { ViewChannel: true, Connect: true, Speak: true }, { reason: 'Trader-only voice access' });
+      for (const staffRole of staff) {
+        await channel.permissionOverwrites.edit(staffRole, { ViewChannel: true, Connect: true, Speak: true }, { reason: 'Preserve staff voice access' });
+      }
+    }
+  }
+  console.log('LINKO Founder-controlled Trader role + trading channel access synced.');
+}
+
 async function buildKlineO(guild) {
   setSetupPhase('01/11 · Fetch server state + migrate legacy structure');
   await guild.roles.fetch();
@@ -7172,6 +7213,7 @@ client.once('clientReady', async () => {
         for (const entry of languageCatalog()) await ensureLanguageDemandReview(fullGuild, entry.key).catch((error) => logLinkoError(`community-demand:${entry.key}`, error));
         await ensureMemberProfileLauncher(fullGuild).catch((error) => logLinkoError('member-profile-launcher', error));
         await syncV1019DiscordStructure(fullGuild).catch((error) => logLinkoError('v10.19-structure-sync', error));
+        await syncFounderTraderAccess(fullGuild).catch((error) => logLinkoError('trader-access-sync', error));
         await syncCanonicalGeneralAndAuditDuplicates(fullGuild).catch((error) => logLinkoError('v10.19.1-channel-dedup', error));
         await syncV1020ContentStructure(fullGuild).catch((error) => logLinkoError('v10.20-content-structure', error));
         await syncInformationChannelVisibility(fullGuild).catch((error) => logLinkoError('information-channel-visibility', error));
