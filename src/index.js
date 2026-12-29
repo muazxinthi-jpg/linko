@@ -2009,7 +2009,48 @@ async function syncFTradersClub(guild) {
   await ensure('FTraders Lounge', ChannelType.GuildVoice, category);
   console.log('[LINKO] FTraders private channels synced');
 }
+function isTradingFloor(channel) {
+  return channel?.type === ChannelType.GuildVoice && (channel.name === '📈 Trading Floor' || channel.name === 'Trading Floor');
+}
+function mayEnterTradingFloor(member) {
+  if (!member) return false;
+  if (member.id === member.guild.ownerId) return true;
+  const roles = member.guild.roles.cache.filter((r) => r.name === 'Trader' && !r.managed);
+  return roles.size === 1 && member.roles.cache.has(roles.first().id);
+}
+function tradingFloorChatAllowed(message) {
+  return isTradingFloor(message.channel) && mayEnterTradingFloor(message.member);
+}
+function tradingFloorOverwrites(guild, trader) {
+  const P = PermissionFlagsBits;
+  return [
+    { id: guild.id, deny: [P.ViewChannel, P.Connect, P.SendMessages, P.ReadMessageHistory, P.EmbedLinks, P.AttachFiles] },
+    { id: trader.id, allow: [P.ViewChannel, P.Connect, P.Speak, P.Stream, P.SendMessages, P.ReadMessageHistory, P.EmbedLinks, P.AttachFiles] },
+    { id: client.user.id, allow: [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.ManageChannels, P.ManageMessages, P.MoveMembers], deny: [P.Connect] },
+  ];
+}
+async function enforceTradingFloorVoice(member, channel) {
+  if (!isTradingFloor(channel) || mayEnterTradingFloor(member)) return false;
+  if (member.voice.channelId === channel.id) {
+    await member.voice.disconnect('Trading Floor is restricted to the Server Founder and Trader role');
+    console.log('[LINKO] Disconnected unauthorized Trading Floor participant');
+  }
+  return true;
+}
+async function syncTradingFloor(channel, trader) {
+  await channel.permissionOverwrites.set(tradingFloorOverwrites(channel.guild, trader), 'LINKO Founder and Trader only');
+  if (channel.userLimit !== 0) await channel.setUserLimit(0, 'Trading Floor: no configured member limit');
+  for (const member of channel.members.values()) {
+    await enforceTradingFloorVoice(member, channel).catch((error) => logLinkoError('trading-floor-voice-enforcement', error));
+  }
+  console.log('[LINKO] Trading Floor synced: owner + Trader only, unlimited voice, links and attachments enabled');
+}
 async function enforceCommunityLinkRule(message) {
+  if (isTradingFloor(message.channel)) {
+    if (tradingFloorChatAllowed(message)) return false;
+    await message.delete().catch((error) => logLinkoError('trading-floor-chat-enforcement', error));
+    return true;
+  }
   if (hasFTradersRole(message.member)) return false;
   if (hasStaffRole(message.member) || message.member.permissions.has(PermissionFlagsBits.Administrator)) return false;
   if (!containsLink(message.content)) return false;
@@ -5508,6 +5549,8 @@ async function syncFounderTraderAccess(guild) {
         ? { ViewChannel: true, Connect: true, Speak: true }
         : { ViewChannel: true, ReadMessageHistory: true, SendMessages: true };
       await channel.permissionOverwrites.edit(trader, flags, { reason: 'Founder controlled Trader access' });
+    } else if (isTradingFloor(channel)) {
+      await syncTradingFloor(channel, trader);
     } else if (traderVoices.has(channel.name) && channel.type === ChannelType.GuildVoice) {
       if (verified && channel.permissionOverwrites.cache.has(verified.id)) {
         await channel.permissionOverwrites.delete(verified, 'Trader-only voice access');
@@ -5703,10 +5746,12 @@ async function buildKlineO(guild) {
   await ensureVoiceChannel(guild, categories.high, { name: '🎙️ Strategy Room', userLimit: 25 }, privateVoiceFor(everyone, l5plus));
   await ensureVoiceChannel(guild, categories.high, { name: '🎙️ Vanguard Room', userLimit: 20 }, privateVoiceFor(everyone, l6plus));
 
-  const publicVoices = [['📈 Trading Floor', 50], ['🌐 Market Room', 50], ['🤖 AI Lab', 30], ['💻 Co-Working', 30], ['💬 Community Lounge', 50], [`🎙️ ${communityName()} AMA`, 99], ['💤 AFK', 99]];
+  const publicVoices = [['📈 Trading Floor', 0], ['🌐 Market Room', 50], ['🤖 AI Lab', 30], ['💻 Co-Working', 30], ['💬 Community Lounge', 50], [`🎙️ ${communityName()} AMA`, 99], ['💤 AFK', 99]];
   for (const [name, limit] of publicVoices) {
     const traderVoice = ['📈 Trading Floor', '🌐 Market Room', '🤖 AI Lab'].includes(name);
-    const c = await ensureVoiceChannel(guild, categories.voice, { name, userLimit: limit, reuseDefaultVoice: name === '💬 Community Lounge' }, privateVoiceFor(everyone, traderVoice ? [roles.trader, ...staff] : [roles.verified, ...staff]));
+    const floor = name === '📈 Trading Floor';
+    const c = await ensureVoiceChannel(guild, categories.voice, { name, userLimit: limit, reuseDefaultVoice: name === '💬 Community Lounge' }, floor ? tradingFloorOverwrites(guild, roles.trader) : privateVoiceFor(everyone, traderVoice ? [roles.trader, ...staff] : [roles.verified, ...staff]));
+    if (floor) await syncTradingFloor(c, roles.trader);
     if (name === '💤 AFK') await guild.setAFKChannel(c, 'LINKO setup').catch(() => {});
   }
 
@@ -7369,6 +7414,7 @@ client.on('guildMemberAdd', async (member) => {
 });
 client.on('guildMemberUpdate', (oldMember, newMember) => {
   if (!isAllowedGuild(newMember.guild.id) || newMember.user.bot) return;
+  if (isTradingFloor(newMember.voice.channel)) enforceTradingFloorVoice(newMember, newMember.voice.channel).catch((error) => logLinkoError('trading-floor-role-change', error));
   const wasBoosting = !!oldMember.premiumSinceTimestamp;
   const isBoosting = !!newMember.premiumSinceTimestamp;
   if (wasBoosting === isBoosting) return;
@@ -7395,6 +7441,10 @@ client.on('voiceStateUpdate', (oldState, newState) => {
   return runWithGuild(guild.id, async () => {
     const oldChannelId = oldState.channelId;
     const newChannelId = newState.channelId;
+    if (newChannelId && isTradingFloor(newState.channel)) {
+      const denied = await enforceTradingFloorVoice(member, newState.channel).catch((error) => { logLinkoError('trading-floor-voice-enforcement', error); return true; });
+      if (denied) { if (oldChannelId && oldChannelId !== newChannelId) closeOpenVoiceSession(member.id, oldChannelId, now()); return; }
+    }
 
     if (oldChannelId !== newChannelId) {
       if (oldChannelId) closeOpenVoiceSession(member.id, oldChannelId, now());
@@ -7500,7 +7550,7 @@ client.on('messageCreate', async (message) => {
     db.prepare('UPDATE member_activation SET introduced_at = COALESCE(introduced_at, ?) WHERE user_id = ?').run(now(), message.author.id);
     scheduleHealthUpdate(message.guild);
   }
-  if (containsLink(message.content) && !hasFTradersRole(message.member)) {
+  if (containsLink(message.content) && !hasFTradersRole(message.member) && !tradingFloorChatAllowed(message)) {
     const managedBlocked = managed && !Number(managed.links_allowed);
     const shouldDelete = (isPublicBlocked && !hasStaffRole(message.member)) || (isSignal && !canShareSignalLinks(message.member)) || (managedBlocked && !hasStaffRole(message.member));
     if (shouldDelete) {
